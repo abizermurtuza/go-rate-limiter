@@ -49,7 +49,11 @@ func TestCheck(t *testing.T) {
 		t.Fatal("a different rule must have its own bucket for the same key")
 	}
 
-	for _, bad := range []string{`not json`, `{"key":"","rule":"slow"}`, `{"key":"k","rule":"nope"}`, `{"key":"` + strings.Repeat("x", 300) + `","rule":"slow"}`} {
+	if _, r := post(t, srv.URL, `{"key":"batch","rule":"slow","n":5}`); r.Granted != 2 || r.Remaining != 0 {
+		t.Fatalf("asking for 5 with a burst of 2: %+v, want 2 granted", r)
+	}
+
+	for _, bad := range []string{`{"key":"k","rule":"slow","n":-1}`, `not json`, `{"key":"","rule":"slow"}`, `{"key":"k","rule":"nope"}`, `{"key":"` + strings.Repeat("x", 300) + `","rule":"slow"}`} {
 		if code, _ := post(t, srv.URL, bad); code != http.StatusBadRequest {
 			t.Errorf("%.40s: got %d, want 400", bad, code)
 		}
@@ -62,9 +66,9 @@ func TestCheck(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	for _, want := range []string{
-		`limiter_decisions_total{rule="slow",result="allowed"} 2`,
+		`limiter_decisions_total{rule="slow",result="allowed"} 4`, // 2 single checks + a batch of 2
 		`limiter_decisions_total{rule="slow",result="denied"} 1`,
-		`limiter_keys 2`,
+		`limiter_keys 3`,
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("metrics missing %q:\n%s", want, body)

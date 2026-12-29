@@ -25,18 +25,20 @@ func fakeNode(t *testing.T, r limiter.Rule) (*httptest.Server, *atomic.Int64) {
 		calls.Add(1)
 		var cr checkRequest
 		_ = json.NewDecoder(req.Body).Decode(&cr)
-		res := l.Allow(cr.Key, r)
-		_ = json.NewEncoder(w).Encode(checkResponse{res.Allowed, res.Remaining, res.RetryAfter.Milliseconds() + 1})
+		granted, res := l.Take(cr.Key, r, cr.N)
+		_ = json.NewEncoder(w).Encode(checkResponse{Allowed: res.Allowed, Granted: granted, Remaining: res.Remaining, RetryAfterMs: res.RetryAfter.Milliseconds() + 1})
 	}))
 	t.Cleanup(s.Close)
 	return s, &calls
 }
 
-func newClient(t *testing.T, nodes ...string) *Client {
+func newClient(t *testing.T, nodes ...string) *Client { return newBatchClient(t, 0, nodes...) }
+
+func newBatchClient(t *testing.T, batch int, nodes ...string) *Client {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	c, err := New(ctx, Config{Nodes: nodes, Rule: "default", HealthInterval: 10 * time.Millisecond, Fallback: limiter.Rule{Rate: 1, Burst: 2}})
+	c, err := New(ctx, Config{Nodes: nodes, Rule: "default", HealthInterval: 10 * time.Millisecond, Fallback: limiter.Rule{Rate: 1, Burst: 2}, Batch: batch})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +107,52 @@ func TestDenialIsCached(t *testing.T) {
 	}
 }
 
+func TestBatchSpendsLeasedTokensLocally(t *testing.T) {
+	s, calls := fakeNode(t, limiter.Rule{Rate: 0.001, Burst: 100})
+	c := newBatchClient(t, 5, s.URL)
+	for i := range 10 {
+		want := Leased
+		if i%5 == 0 {
+			want = Remote // every 5th request takes a new batch
+		}
+		if res, src := c.Allow(context.Background(), "k"); !res.Allowed || src != want {
+			t.Fatalf("request %d: %+v from %v, want allowed from %v", i, res, src, want)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("node got %d checks for 10 requests, want 2", calls.Load())
+	}
+}
+
+func TestLeaseExpires(t *testing.T) {
+	defer func(d time.Duration) { leaseTTL = d }(leaseTTL)
+	leaseTTL = 20 * time.Millisecond
+	s, calls := fakeNode(t, limiter.Rule{Rate: 0.001, Burst: 100})
+	c := newBatchClient(t, 5, s.URL)
+	c.Allow(context.Background(), "k")
+	time.Sleep(30 * time.Millisecond)
+	if _, src := c.Allow(context.Background(), "k"); src != Remote || calls.Load() != 2 {
+		t.Fatalf("after the lease expired: decided by %v after %d checks, want a new check", src, calls.Load())
+	}
+}
+
+// TestBatchingNeverGrantsMoreThanTheBucket has two callers lease from one bucket of 10.
+func TestBatchingNeverGrantsMoreThanTheBucket(t *testing.T) {
+	s, _ := fakeNode(t, limiter.Rule{Rate: 0.001, Burst: 10})
+	a, b := newBatchClient(t, 4, s.URL), newBatchClient(t, 4, s.URL)
+	allowed := 0
+	for range 20 {
+		for _, c := range []*Client{a, b} {
+			if res, _ := c.Allow(context.Background(), "k"); res.Allowed {
+				allowed++
+			}
+		}
+	}
+	if allowed != 10 {
+		t.Fatalf("%d allowed across both callers, want exactly the burst of 10", allowed)
+	}
+}
+
 func TestFallbackWhenNoNodeAnswers(t *testing.T) {
 	s, _ := fakeNode(t, limiter.Rule{Rate: 1, Burst: 100})
 	c := newClient(t, s.URL)
@@ -142,6 +190,7 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		{Nodes: []string{"localhost:9200"}, Rule: "default", Fallback: limiter.Rule{Rate: 1, Burst: 1}},
 		{Nodes: []string{"http://a:9200"}, Fallback: limiter.Rule{Rate: 1, Burst: 1}},
 		{Nodes: []string{"http://a:9200"}, Rule: "default"},
+		{Nodes: []string{"http://a:9200"}, Rule: "default", Fallback: limiter.Rule{Rate: 1, Burst: 1}, Batch: -1},
 	} {
 		if _, err := New(context.Background(), cfg); err == nil {
 			t.Errorf("%+v should be rejected", cfg)

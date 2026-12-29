@@ -44,6 +44,29 @@ func TestAllow(t *testing.T) {
 	}
 }
 
+func TestTake(t *testing.T) {
+	l, now := fake()
+	r := Rule{Rate: 10, Burst: 5}
+	steps := []struct {
+		at               time.Duration
+		n, granted, left int
+		retry            time.Duration
+	}{
+		{0, 3, 3, 2, 0},
+		{0, 3, 2, 0, 0}, // only 2 left: a partial grant
+		{0, 3, 0, 0, 100 * time.Millisecond},
+		{250 * time.Millisecond, 3, 2, 0, 0}, // 2.5 tokens refilled; only whole tokens are granted
+		{300 * time.Millisecond, 0, 1, 0, 0}, // n < 1 counts as 1
+	}
+	for i, s := range steps {
+		*now = int64(s.at)
+		granted, res := l.Take("k", r, s.n)
+		if granted != s.granted || res.Allowed != (s.granted > 0) || res.Remaining != s.left || res.RetryAfter != s.retry {
+			t.Fatalf("step %d: granted %d, %+v; want granted %d, remaining %d, retry %v", i, granted, res, s.granted, s.left, s.retry)
+		}
+	}
+}
+
 func TestSweep(t *testing.T) {
 	l, now := fake()
 	r := Rule{Rate: 1, Burst: 5}

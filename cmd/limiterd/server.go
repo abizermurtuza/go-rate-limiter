@@ -35,10 +35,12 @@ func (s *server) routes() http.Handler {
 type checkRequest struct {
 	Key  string `json:"key"`
 	Rule string `json:"rule"`
+	N    int    `json:"n"` // tokens wanted, for callers that spend them locally; 0 means 1
 }
 
 type checkResponse struct {
 	Allowed      bool  `json:"allowed"`
+	Granted      int   `json:"granted"` // at most n; 0 when denied
 	Remaining    int   `json:"remaining"`
 	RetryAfterMs int64 `json:"retry_after_ms"`
 }
@@ -53,19 +55,23 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "key must be 1-256 bytes", http.StatusBadRequest)
 		return
 	}
+	if req.N < 0 {
+		http.Error(w, "n must be >= 0", http.StatusBadRequest)
+		return
+	}
 	rule, ok := (*s.rules.Load())[req.Rule]
 	if !ok {
 		http.Error(w, "unknown rule", http.StatusBadRequest)
 		return
 	}
-	res := s.lim.Allow(req.Rule+"\x00"+req.Key, rule) // the rule is part of the key, so rules never share buckets
+	granted, res := s.lim.Take(req.Rule+"\x00"+req.Key, rule, req.N) // the rule is part of the key, so rules never share buckets
 
 	c, ok := s.counts.Load(req.Rule)
 	if !ok {
 		c, _ = s.counts.LoadOrStore(req.Rule, new([2]atomic.Uint64))
 	}
 	if res.Allowed {
-		c.(*[2]atomic.Uint64)[0].Add(1)
+		c.(*[2]atomic.Uint64)[0].Add(uint64(granted))
 	} else {
 		c.(*[2]atomic.Uint64)[1].Add(1)
 	}
@@ -73,6 +79,7 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(checkResponse{
 		Allowed:      res.Allowed,
+		Granted:      granted,
 		Remaining:    res.Remaining,
 		RetryAfterMs: int64((res.RetryAfter + time.Millisecond - 1) / time.Millisecond), // round up, never early
 	})
@@ -85,7 +92,7 @@ func (s *server) metrics(w http.ResponseWriter, _ *http.Request) {
 	s.counts.Range(func(k, _ any) bool { names = append(names, k.(string)); return true })
 	slices.Sort(names)
 
-	fmt.Fprint(w, "# HELP limiter_decisions_total Checks answered, by rule and result.\n# TYPE limiter_decisions_total counter\n")
+	fmt.Fprint(w, "# HELP limiter_decisions_total Tokens granted and checks denied, by rule.\n# TYPE limiter_decisions_total counter\n")
 	for _, n := range names {
 		c, _ := s.counts.Load(n)
 		fmt.Fprintf(w, "limiter_decisions_total{rule=%q,result=\"allowed\"} %d\n", n, c.(*[2]atomic.Uint64)[0].Load())
