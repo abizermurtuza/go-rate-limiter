@@ -15,11 +15,18 @@ import (
 
 // TestChaosNodeKilledUnderLoad runs 3 limiter nodes and 2 callers (two balancers) sharing
 // them, kills one node partway through, and checks that the limit still holds across both
-// callers: at most one extra burst per key from the move, plus the fallback bursts.
+// callers: at most one extra burst per key from the move, plus the fallback bursts, plus
+// with batching the tokens each caller still holds from the dead node.
 func TestChaosNodeKilledUnderLoad(t *testing.T) {
+	for _, batch := range []int{1, 5} {
+		t.Run(fmt.Sprint("batch=", batch), func(t *testing.T) { chaos(t, batch) })
+	}
+}
+
+func chaos(t *testing.T, batch int) {
 	rule := limiter.Rule{Rate: 50, Burst: 20}
 	fallback := limiter.Rule{Rate: 10, Burst: 5}
-	const keys, callers, workers = 10, 2, 8
+	const keys, callers, workers = 30, 2, 8 // enough keys that every node owns some: with 10, one owns none 1.7% of the time
 
 	var nodes []*httptest.Server
 	var urls []string
@@ -32,7 +39,7 @@ func TestChaosNodeKilledUnderLoad(t *testing.T) {
 	defer cancel()
 	var cs []*client.Client
 	for range callers {
-		c, err := client.New(ctx, client.Config{Nodes: urls, Rule: "default", HealthInterval: 50 * time.Millisecond, Fallback: fallback})
+		c, err := client.New(ctx, client.Config{Nodes: urls, Rule: "default", HealthInterval: 50 * time.Millisecond, Fallback: fallback, Batch: batch})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,7 +47,7 @@ func TestChaosNodeKilledUnderLoad(t *testing.T) {
 	}
 
 	var allowed [keys]atomic.Int64
-	var bySource [3]atomic.Int64
+	var bySource [client.Leased + 1]atomic.Int64
 	start := time.Now()
 	deadline := start.Add(1500 * time.Millisecond)
 	var wg sync.WaitGroup
@@ -66,7 +73,7 @@ func TestChaosNodeKilledUnderLoad(t *testing.T) {
 	elapsed := time.Since(start).Seconds()
 
 	steady := float64(rule.Burst) + rule.Rate*elapsed
-	limit := steady + float64(rule.Burst) + callers*float64(fallback.Burst)
+	limit := steady + float64(rule.Burst) + callers*float64(fallback.Burst+batch)
 	var total int64
 	for k := range allowed {
 		n := allowed[k].Load()
@@ -75,8 +82,8 @@ func TestChaosNodeKilledUnderLoad(t *testing.T) {
 			t.Errorf("key %d: %d allowed in %.2fs, limit %.0f", k, n, elapsed, limit)
 		}
 	}
-	t.Logf("%d allowed across %d keys in %.2fs (steady-state %.0f per key); decided by limiter %d, cache %d, fallback %d",
-		total, keys, elapsed, steady, bySource[client.Remote].Load(), bySource[client.Cached].Load(), bySource[client.Fallback].Load())
+	t.Logf("%d allowed across %d keys in %.2fs (steady-state %.0f per key); decided by limiter %d, lease %d, cache %d, fallback %d",
+		total, keys, elapsed, steady, bySource[client.Remote].Load(), bySource[client.Leased].Load(), bySource[client.Cached].Load(), bySource[client.Fallback].Load())
 	if float64(total) < 0.8*keys*rule.Rate*elapsed {
 		t.Errorf("only %d allowed: the limiter must not deny traffic that is within the limit", total)
 	}
