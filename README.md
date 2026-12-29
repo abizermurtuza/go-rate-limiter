@@ -1,13 +1,13 @@
 # go-rate-limiter
 
-A distributed rate limiter written in Go using only the standard library. It sits behind my [load balancer](https://github.com/abizermurtuza/go-load-balancer), so every balancer instance enforces the same limit per client instead of each keeping its own.
+A distributed rate limiter written in Go using only the standard library. It sits behind my [load balancer](https://github.com/abizermurtuza/go-load-balancer) and gives each client one limit across all balancer instances.
 
 - GCRA, a token bucket stored as one number per key: the time the key's next request is due. A check is O(1) and gives an exact `Retry-After`. It runs on the monotonic clock, so wall-clock jumps change nothing.
-- Each key is owned by one `limiterd` node. Callers pick the node by rendezvous hashing over the healthy nodes, so nodes never talk to each other, and any number of balancers agree on where a key lives without coordinating.
-- When a node fails a check, the caller stops using it at once and its keys move to the next node. A health probe brings it back. Only the dead node's keys move.
+- Each key is owned by one `limiterd` node. Callers pick the node by rendezvous hashing over the healthy nodes, so any number of balancers agree on where a key lives and the nodes never talk to each other.
+- When a node fails a check, the caller stops using it at once and moves that node's keys, and only those, to the next node. A health probe brings it back.
 - A denial is cached in the caller until its retry time, so a client over its limit costs no network calls. In the chaos test the cache answered 98% of decisions.
-- Token batching: with `Batch` set, one check takes that many tokens from the node and the caller spends the rest locally for up to 1 s. A busy client then costs one network call per batch. Two callers can never get more than the bucket holds between them.
-- If no node answers, the caller applies a fallback rule locally. A limiter outage loosens limits instead of removing them.
+- With `Batch` set, one check takes that many tokens from the node and the caller spends the rest locally for up to 1 s, so a busy client costs one network call per batch. Two callers together never get more than the bucket holds.
+- If no node answers, the caller applies a fallback rule locally, so clients are still limited during an outage.
 - Rules reload within 2 s of an edit. An invalid edit is logged and ignored.
 - `GET /metrics` serves decisions by rule and result, and the number of keys held, in the Prometheus format.
 - A sweeper drops keys whose bucket has refilled, so idle clients cost no memory.
@@ -39,7 +39,7 @@ c, err := client.New(ctx, client.Config{
 	Fallback: limiter.Rule{Rate: 5, Burst: 10}, // used here when no node answers
 	Batch:    10,                                // tokens per check; 0 checks every request
 })
-res, src := c.Allow(ctx, "ip:1.2.3.4") // src: limiter, cache or fallback
+res, src := c.Allow(ctx, "ip:1.2.3.4") // src: limiter, lease, cache or fallback
 ```
 
 Every caller must spell the node URLs the same way. Their order doesn't matter.
@@ -55,12 +55,13 @@ Rule names are 1-64 letters, digits, `_` or `-`. A rule is part of the key, so t
 
 ## Trade-offs
 
-- A node keeps its buckets only in memory. When a node dies or restarts, each of its keys starts over with a full bucket on the next node, so a client can get one extra burst. The chaos test checks that bound.
+- A node keeps its buckets only in memory. When a node dies or restarts, each of its keys starts over with a full bucket on the next node, so a client can get one extra burst.
 - A slow check (over the timeout) also takes a node out until its next probe, about 1 s. Its keys then move and get the same one extra burst.
 - The fallback rule applies per balancer. With N balancers and every node down, a client can get N times the fallback rate, so set it to the real limit divided by N.
 - If you already run Redis, or limits must survive restarts exactly, GCRA as a Lua script in Redis does the same job with one dependency. I built the nodes myself because the distribution is the interesting part.
 - Batched tokens are held by the caller that took them. With a burst of 20, two balancers and `Batch: 10`, one balancer can hold all of a client's burst while the client's next request arrives through the other balancer and is denied. Keep `Batch` well under the burst divided by the number of balancers. Unspent tokens expire after 1 s, which only makes the limit stricter.
-- When a node dies, the tokens callers leased from it stay spendable, so the extra allowance after a failure grows by up to `Batch` per caller per key. The chaos test runs with and without batching and checks that bound.
+- When a node dies, the tokens callers leased from it stay spendable, so the extra allowance after a failure grows by up to `Batch` per caller per key.
+- The chaos test kills a node under load, with and without batching, and checks that no key gets more than one extra burst plus the fallback and leased tokens.
 - Not done yet: replicating buckets to a second node, and authentication. Keep `limiterd` on a private network: anyone who can reach `/check` can spend another client's tokens.
 
 ## Test
@@ -92,7 +93,7 @@ Through the load balancer with `cmd/loadtest` (32 workers, 10 s, one backend, 3 
 | Client over a 100/s limit (burst 100) | 35,480 req/s answered, 110 req/s allowed | 2.7 ms | 24 ms |
 | Rate limiting, all limiter nodes down | 16,786 req/s | 1.7 ms | 4.6 ms |
 
-Checking every allowed request with a node costs about 0.7 ms at p50 and 30% of throughput, because the limiter shares the CPU with everything else here. Over-limit traffic is cheap: cached denials answered 35k req/s, and 110 req/s got through, which is the 100/s rate plus the burst of 100 spread over the 10 s run. With every node down the fallback runs in-process, so throughput is close to having no limiter. Token batching removes most of that cost (below).
+Checking every allowed request with a node costs about 0.7 ms at p50 and 30% of throughput, because the limiter shares the CPU with everything else here. Over-limit traffic is cheap: cached denials answered 35k req/s, and 110 req/s got through, which is the 100/s rate plus the burst of 100 spread over the 10 s run. With every node down the fallback runs in-process, so throughput is close to having no limiter. Token batching removes most of the 30%.
 
 ### Token batching
 
@@ -106,4 +107,4 @@ A later session on the same laptop, with other apps running, so absolute numbers
 | `batch: 50` (1 run) | 9,734 req/s | 3.1 ms | 8.0 ms |
 | Client over a 100/s limit (burst 100), `batch: 10` | 110 req/s allowed | 3.8 ms | 33 ms |
 
-With `batch: 10`, 90% of decisions came from leased tokens and exactly one request in ten reached a node. Throughput was within the run-to-run noise of no rate limiting. The over-limit row allows the same 110 req/s as without batching, so the limit holds. Raising the batch to 50 added nothing measurable.
+With `batch: 10`, 90% of decisions came from leased tokens and exactly one request in ten reached a node. Throughput was within the run-to-run noise of no rate limiting. A client over its limit still got exactly 110 req/s, the same as without batching. Raising the batch to 50 added nothing measurable.
